@@ -26,7 +26,7 @@ while ~exist(fullfile(directory,'SHUTDOWN'),'file')
         r=jsondecode(fileread(command.requestFile));
         if strcmp(command.entry,'bds_capture_entry')
             phase='generation';
-        elseif strcmp(command.entry,'bds_capture_analyze')
+        elseif any(strcmp(command.entry,{'bds_capture_analyze','gps_capture_analyze'}))
             phase='analysis';
         else
             error('BDS:WorkerCommand','Unknown capture command.');

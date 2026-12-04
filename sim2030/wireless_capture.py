@@ -1,16 +1,13 @@
-"""Local MATLAB capture orchestration. No waveform synthesis or RF transmission here."""
+"""Local receive-only monitoring for the timing scenario."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
-import hashlib
 import json
 import os
 from pathlib import Path
-import queue
-import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -18,11 +15,8 @@ import uuid
 from sim2030.matlab_worker import MatlabWorker
 
 MATLAB_SOURCE = Path(__file__).resolve().parents[1] / 'matlab' / 'beidou_b1i'
-WRITING = {'queued', 'initializing', 'generating', 'stopping', 'finalizing'}
-PLOTS = ('i_envelope.png', 'q_envelope.png', 'mean_psd.png', 'prn_search.png',
-         'correlation.png', 'overview.png', 'presence.png')
-CHARTS = ('mean_psd.json', 'prn_search.json', 'correlation.json')
-FILES = {'manifest.json', 'analysis.json', *PLOTS, *CHARTS}
+SAMPLE_BYTES = 4
+BLOCK_BYTES = 256 * 1024
 
 
 def read_json(path, default=None):
@@ -39,14 +33,6 @@ def write_json(path, value):
     os.replace(tmp, path)
 
 
-def utc():
-    return datetime.now(timezone.utc).isoformat()
-
-
-def matlab_quote(path):
-    return str(path).replace("'", "''")
-
-
 def default_matlab():
     found = shutil.which('matlab')
     if found:
@@ -59,370 +45,300 @@ def default_matlab():
 
 
 class CaptureManager:
-    def __init__(self, state_directory):
+    """Copy local interleaved I/Q into closed volumes, paced by active wall time."""
+
+    def __init__(self, state_directory, clock=time.monotonic_ns):
         self.directory = Path(state_directory).resolve()
         self.directory.mkdir(parents=True, exist_ok=True)
-        self.lock = threading.RLock()
-        self.compute = threading.Lock()  # one generation task; analysis uses a separate warm worker
-        self.workers = {}
-        self.worker_factory = MatlabWorker
-        self.scene_active = False
-        self.receiver_error = ''
-        self.wake = threading.Event()
-        self.analysis_queue = queue.Queue()
-        self.settings = read_json(self.directory / 'settings.json', {})
-        self.settings.setdefault('enabled', False)
-        self.settings.setdefault('output_directory', '')
-        self.settings.setdefault('matlab', default_matlab())
-        self.tasks = read_json(self.directory / 'tasks.json', [])
-        self.threads = []
+        settings = read_json(self.directory / 'settings.json')
+        self.settings = settings if isinstance(settings, dict) else {}
+        self.clock = clock
+        self.condition = threading.Condition()
         self.closed = False
-        for task in self.tasks:
-            if task['phase'] in WRITING or task['analysis'] in {'queued', 'running'}:
-                # Never declare an orphan task successful. Request cooperative stop if MATLAB survived.
-                Path(task['directory'], 'STOP').touch(exist_ok=True)
-                task.update(phase='interrupted', analysis='interrupted', error='服务曾中断；保留文件，未确认任务完整结束')
-        self._save()
-        self.analyzer = threading.Thread(target=self._analysis_loop, daemon=True)
+        self.current = None
+        self.inputs = []
+        self.source = None
+        self.volume = None
+        self.pending = None
+        self.worker = None
+        self.worker_factory = MatlabWorker
+        self.writer = threading.Thread(target=self._copy, daemon=True)
+        self.analyzer = threading.Thread(target=self._analyze, daemon=True)
+        self.writer.start()
         self.analyzer.start()
-        self.monitor = threading.Thread(target=self._monitor, daemon=True)
-        self.monitor.start()
 
-    def _save(self):
-        write_json(self.directory / 'tasks.json', self.tasks)
+    @staticmethod
+    def _output(value):
+        if not isinstance(value, str) or not value.strip() or not Path(value).is_absolute():
+            raise ValueError('请先为检测节点设置保存位置（绝对路径）')
+        return Path(value).resolve()
 
     def configure(self, values):
-        with self.lock:
-            if self.busy() or self.analysis_busy():
-                raise ValueError('上一轮生成、分析或文件收尾尚未结束，暂不能更改设置')
-            enabled = values.get('enabled', False)
-            if not isinstance(enabled, bool):
-                raise ValueError('启用开关必须为布尔值')
-            output = values.get('output_directory', '')
-            executable = values.get('matlab', self.settings['matlab'])
-            if not isinstance(output, str) or not isinstance(executable, str):
-                raise ValueError('目录和 MATLAB 位置必须为文本')
-            if enabled:
-                self._preflight(output, executable)
-            changed = self.settings != {'enabled': enabled, 'output_directory': output, 'matlab': executable}
-            if changed or any(w.status()['phase'] == 'failed' for w in self.workers.values()):
-                self._release_workers()
-            self.receiver_error = ''
-            self.settings = {'enabled': enabled, 'output_directory': output, 'matlab': executable}
-            write_json(self.directory / 'settings.json', self.settings)
-            self._prepare_receiver()
+        directory = self._output(values.get('output_directory'))
+        directory.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryFile(dir=directory):
+            pass
+        with self.condition:
+            settings = {**self.settings, 'output_directory': str(directory)}
+            write_json(self.directory / 'settings.json', settings)
+            self.settings = settings
             return self.snapshot()
 
-    def set_scene(self, active):
-        with self.lock:
-            self.scene_active = bool(active)
-            self._prepare_receiver()
-
-    def _release_workers(self):
-        for worker in self.workers.values():
-            worker.close()
-        self.workers = {}
-
-    def _prepare_receiver(self):
-        if self.closed or not self.scene_active or not self.settings['enabled'] or self.workers:
-            return
-        try:
-            executable = self._preflight(self.settings['output_directory'], self.settings['matlab'])
-            session = self.directory / 'workers' / uuid.uuid4().hex
-            self.receiver_error = ''
-            for role in ('generation', 'analysis'):
-                self.workers[role] = self.worker_factory(session / role, executable, MATLAB_SOURCE, role)
-        except (ValueError, OSError) as exc:
-            self.receiver_error = str(exc)
-            self._release_workers()
-
-    def analysis_busy(self):
-        return any(t['analysis'] in {'queued', 'running'} for t in self.tasks)
-
-    def receiver(self):
-        if not self.settings['enabled']:
-            return {'phase':'disabled', 'detail':'无线采集未启用'}
-        if self.receiver_error:
-            return {'phase':'failed', 'detail':self.receiver_error}
-        if not self.workers:
-            return {'phase':'inactive', 'detail':'加载授时攻击场景并保存有效设置后准备接收装置'}
-        states = [worker.status() for worker in self.workers.values()]
-        failure = next((state for state in states if state['phase'] == 'failed'), None)
-        if failure:
-            return {'phase':'failed', 'detail':failure['error']}
-        if any(state['phase'] in {'preparing', 'stopped'} for state in states):
-            return {'phase':'preparing', 'detail':'接收装置准备中'}
-        if self.busy() or self.analysis_busy() or any(state['phase'] == 'busy' for state in states):
-            return {'phase':'busy', 'detail':'接收装置处理中'}
-        return {'phase':'ready', 'detail':'接收装置已就绪'}
-
-    def _queue_analysis(self, task, metadata=None):
-        if task['analysis'] != 'waiting':
-            return
-        folder = Path(task['directory'])
-        if metadata:
-            write_json(folder / 'analysis_request.json', {'taskDirectory':str(folder), 'metadataFile':str(metadata)})
-        task['analysis'] = 'queued'
-        self._save()
-        self.analysis_queue.put(task)
-
-    def _monitor(self):
-        last_lease = 0
-        while not self.wake.wait(.1):
-            with self.lock:
-                renew = time.monotonic()-last_lease > 2
-                if renew:
-                    last_lease = time.monotonic()
-                for worker in self.workers.values():
-                    # Worker exits if the service disappears and this lease becomes stale.
-                    if renew:
-                        try:
-                            Path(worker.directory, 'LEASE').touch(exist_ok=True)
-                        except OSError as exc:
-                            self.receiver_error = '接收装置续期失败：' + str(exc)
-                for task in self.tasks:
-                    if task['phase'] not in WRITING or task['analysis'] != 'waiting':
-                        continue
-                    metadata = Path(task['directory'], 'first_segment.json')
-                    meta = read_json(metadata)
-                    if not meta:
-                        continue
-                    try:
-                        row = meta['segments']
-                        if isinstance(row, list):
-                            row = row[0]
-                        path = self._file(task, row['fileName'])
-                        if row['startSample'] == 0 and row['sampleCount'] > 0 and path.stat().st_size == row['sampleCount'] * 8:
-                            self._queue_analysis(task, metadata)
-                    except (KeyError, ValueError, OSError, IndexError, TypeError):
-                        continue
-
-    def _preflight(self, output, executable):
-        if not output or not Path(output).is_absolute():
-            raise ValueError('请选择绝对保存目录')
-        root = Path(output)
-        root.mkdir(parents=True, exist_ok=True)
-        probe = root / ('.capture-write-check-' + uuid.uuid4().hex)
-        try:
-            probe.write_bytes(b'')
-        finally:
-            probe.unlink(missing_ok=True)
-        resolved = shutil.which(executable) if executable else None
-        if not resolved or not Path(resolved).is_file():
-            raise ValueError('未找到 MATLAB，请填写 R2024a 的 matlab.exe 完整路径')
-        if shutil.disk_usage(root).free < 512 * 1024**2:
-            raise ValueError('保存目录至少需要 512 MiB 可用空间')
-        return str(Path(resolved).resolve())
-
-    def busy(self):
-        return any(t['phase'] in WRITING for t in self.tasks)
-
     def prepare_new_run(self):
-        with self.lock:
-            if self.busy():
-                self.stop()
-                raise ValueError('已请求停止上一轮采集，文件收尾完成后请再次加载运行；图表分析无需等待')
+        with self.condition:
+            self.stop()
+            self.current = None
+            self.pending = None
 
-    def start(self, run_id):
-        with self.lock:
-            if not self.settings['enabled']:
-                return None
-            if self.closed or self.busy():
-                raise ValueError('上一轮采集尚未完成收尾')
-            executable = self._preflight(self.settings['output_directory'], self.settings['matlab'])
-            self._prepare_receiver()
-            receiver = self.receiver()
-            if receiver['phase'] == 'failed':
-                raise ValueError(receiver['detail'])
-            if receiver['phase'] == 'busy':
-                raise ValueError('上一轮采集或分析尚未完成，请稍后')
-            if receiver['phase'] != 'ready':
-                raise ValueError('相关装置启动中，请稍后')
-            task_id = uuid.uuid4().hex
-            folder = Path(self.settings['output_directory']).resolve() / ('capture_' + task_id)
-            (folder / 'detector').mkdir(parents=True)
-            task = {'id': task_id, 'run_id': run_id, 'directory': str(folder), 'matlab': executable,
-                    'created_at': utc(), 'started_monotonic': time.monotonic(), 'phase': 'queued',
-                    'analysis': 'waiting', 'error': '', 'stop_requested_at': None, 'data_ready': False}
-            write_json(folder / 'request.json', {'taskDirectory': str(folder),
-                       'maxBytes': min(2 * 1024**3, shutil.disk_usage(folder).free - 256 * 1024**2),
-                       'serviceLeaseFile': str(self.workers['generation'].directory / 'LEASE')})
-            self.tasks.append(task)
-            self._save()
-            thread = threading.Thread(target=self._generate, args=(task,), daemon=True)
-            self.threads.append(thread)
-            thread.start()
-            return task_id
-
-    def stop(self, task_id=None):
-        with self.lock:
-            for task in self.tasks:
-                if task['phase'] in WRITING and (task_id is None or task['id'] == task_id):
-                    Path(task['directory'], 'STOP').touch(exist_ok=True)
-                    if not task['stop_requested_at']:
-                        task.update(stop_requested_at=utc(), wall_seconds=time.monotonic()-task['started_monotonic'])
-                    task['phase'] = 'stopping'
-            self._save()
-
-    def _invoke(self, task, entry, log_name):
-        role = {'bds_capture_entry':'generation', 'bds_capture_analyze':'analysis'}.get(entry)
-        if role is None:
-            raise ValueError('未知 MATLAB 接入入口')
-        folder = Path(task['directory'])
-        request = folder / ('analysis_request.json' if role == 'analysis' and (folder / 'analysis_request.json').exists() else 'request.json')
-        code = self.workers[role].run(request, entry, folder / log_name)
-        with self.lock:
-            task[role + '_exit_code'] = code
-            if role == 'generation':
-                task['exit_code'] = code
-            self._save()
-        return code
-
-    def _generate(self, task):
-        try:
-            with self.compute:
-                with self.lock:
-                    if Path(task['directory'], 'STOP').exists():
-                        task.update(phase='empty', analysis='not_needed', finished_at=utc())
-                        self._save()
-                        return
-                    task['phase'] = 'initializing'
-                    self._save()
-                exit_code = self._invoke(task, 'bds_capture_entry', 'generation.log')
-            result = read_json(Path(task['directory'], 'generated.json'))
-            if exit_code != 0 or not result:
-                error = read_json(Path(task['directory'], 'generation_error.json'), {}) or read_json(Path(task['directory'], 'generation_launch_error.json'), {})
-                raise ValueError(error.get('message') or f'MATLAB 退出码 {exit_code}，未获得完整生成结果；请查看 generation.log 和接收装置 worker.log')
-            with self.lock:
-                task['phase'] = 'finalizing'
-                self._save()
-            if result.get('empty'):
-                with self.lock:
-                    task.update(phase='empty', analysis='not_needed', finished_at=utc())
-                    self._save()
+    def start(self, run_id, paused=False):
+        with self.condition:
+            if self.current:
+                if self.current['phase'] == 'paused' and not paused:
+                    self.current['phase'] = 'running'
+                    self.origin = self.clock()
+                    self.origin_bytes = self.current['bytes']
+                    self.condition.notify_all()
                 return
-            manifest = self._finalize(task, result)
-            with self.lock:
-                task.update(phase='ready', data_ready=True, finished_at=utc(),
-                            signal_seconds=manifest['signal_seconds'], sample_count=manifest['sample_count'])
-                if not task['stop_requested_at']:
-                    task['wall_seconds'] = time.monotonic()-task['started_monotonic']
-                self._save()
-                self._queue_analysis(task)
-        except Exception as exc:
-            with self.lock:
-                task.update(phase='failed', error=str(exc), finished_at=utc())
-                if task['analysis'] == 'waiting':
-                    task['analysis'] = 'not_started'
-                self._save()
-
-    def _finalize(self, task, result):
-        root = Path(task['directory']).resolve()
-        metadata = Path(result['metadataFile']).resolve()
-        if not metadata.is_relative_to(root / 'private'):
-            raise ValueError('MATLAB 元数据目录异常')
-        meta = read_json(metadata)
-        if not meta or not meta.get('verification', {}).get('structuralPassed'):
-            raise ValueError('MATLAB 文件结构校验未通过')
-        segments = meta['segments']
-        if isinstance(segments, dict):
-            segments = [segments]
-        index = []
-        start = 0
-        for row in segments:
-            name = Path(row['fileName'].replace('\\', '/')).name
-            path = self._file(task, name)
-            if row['startSample'] != start or row['sampleCount'] <= 0 or path.stat().st_size != row['sampleCount'] * 8:
-                raise ValueError('分片不连续或文件大小不符')
-            digest = hashlib.sha256()
-            with path.open('rb') as stream:
-                for block in iter(lambda: stream.read(1024**2), b''):
-                    digest.update(block)
-            index.append({'name': name, 'start_sample': start, 'sample_count': row['sampleCount'],
-                          'bytes': path.stat().st_size, 'sha256': digest.hexdigest(), 'ready': True})
-            start += row['sampleCount']
-        if start != meta['numberComplexSamples']:
-            raise ValueError('总样本数与分片不一致')
-        manifest = {'schema': 'detector-iq-v1', 'sample_rate_hz': meta['sampleRateHz'],
-                    'format': 'little-endian float32 I0,Q0,I1,Q1,...', 'sample_count': start,
-                    'signal_seconds': start / meta['sampleRateHz'], 'segments': index,
-                    'capture_requested_at': task['created_at'], 'stop_requested_at': task['stop_requested_at'],
-                    'data_ready': True}
-        write_json(root / 'detector' / 'manifest.json', manifest)
-        return manifest
-
-    def _analysis_loop(self):
-        while True:
-            task = self.analysis_queue.get()
-            if task is None:
-                return
+            root = self._output(self.settings.get('output_directory'))
+            config = read_json(self.directory / 'replay.json')
+            if not isinstance(config, dict):
+                raise ValueError('检测节点的后台配置未就绪')
+            rate = config.get('sample_rate_hz', 25_000_000)
+            volume_size = config.get('volume_bytes', 5_000_000)
+            byte_order = config.get('byte_order', 'ieee-le')
+            if type(rate) is not int or rate < 1000 or rate % 1000:
+                raise ValueError('后台监测采样率须为 1000 Hz 的整数倍')
+            if type(volume_size) is not int or volume_size % SAMPLE_BYTES or volume_size < rate // 50 * SAMPLE_BYTES:
+                raise ValueError('后台分卷容量须与复样点对齐，并至少容纳 20 毫秒样本')
+            if byte_order not in ('ieee-le', 'ieee-be'):
+                raise ValueError('后台监测字节序配置无效')
+            streams = []
             try:
-                with self.lock:
-                    task['analysis'] = 'running'
-                    self._save()
-                code = self._invoke(task, 'bds_capture_analyze', 'analysis.log')
-                report = read_json(Path(task['directory'], 'detector/analysis.json'))
-                if code != 0 or not report:
-                    raise ValueError('图表分析未正常完成，请查看分析日志')
-                with self.lock:
-                    task['analysis'] = 'complete' if report.get('overview') == 'saved' and report.get('presence') != 'failed' else 'partial'
-                    self._save()
-            except Exception as exc:
-                with self.lock:
-                    task.update(analysis='failed', analysis_error=str(exc))
-                    self._save()
-            finally:
-                self.analysis_queue.task_done()
+                for kind in ('normal', 'mixed'):
+                    value = config.get(kind)
+                    if not isinstance(value, str) or not Path(value).is_absolute() or not Path(value).is_file():
+                        raise ValueError('检测节点的后台输入未就绪，请检查部署配置')
+                    stream = open(value, 'rb')
+                    streams.append(stream)
+                    size = os.fstat(stream.fileno()).st_size
+                    if not size or size % SAMPLE_BYTES:
+                        raise ValueError('检测节点的后台输入格式无效')
+                folder = root / ('capture_' + uuid.uuid4().hex)
+                folder.mkdir()
+            except (ValueError, OSError):
+                for stream in streams:
+                    stream.close()
+                raise
+            self.inputs = streams
+            self.source = streams[0]
+            self.volume_size = volume_size
+            self.origin = self.clock()
+            self.origin_bytes = 0
+            self.current = dict(run_id=run_id, directory=folder, phase='paused' if paused else 'running',
+                                bytes=0, volumes=0, volume_bytes=0, charts=None,
+                                analysis='waiting', error='', rate=rate, byte_order=byte_order,
+                                matlab=config.get('matlab') or self.settings.get('matlab') or default_matlab())
+            self.condition.notify_all()
 
-    def task(self, task_id):
-        return next((t for t in self.tasks if t['id'] == task_id), None)
+    def pause(self):
+        with self.condition:
+            if self.current and self.current['phase'] == 'running':
+                self.current['phase'] = 'paused'
 
-    def _file(self, task, name):
-        if name not in FILES and not re.fullmatch(r'segment_\d{6}\.iq\.f32', name):
-            raise ValueError('不允许访问该文件')
-        root = Path(task['directory'], 'detector').resolve()
-        path = (root / name).resolve()
-        if path.parent != root:
-            raise ValueError('文件必须位于本轮检测目录')
-        return path
+    def switch(self, mixed):
+        with self.condition:
+            if self.inputs:
+                self.source = self.inputs[int(mixed)]
+                try:
+                    self.source.seek(0)
+                except OSError as exc:
+                    self.current['error'] = '检测节点切换失败'
+                    self._log_error(exc)
+                    self._finish('failed')
+                    return
+                self.origin = self.clock()
+                self.origin_bytes = self.current['bytes']
+                self.condition.notify_all()
 
-    def file(self, task_id, name):
-        task = self.task(task_id)
-        if not task:
-            raise ValueError('任务不存在')
-        return self._file(task, name)
+    def stop(self):
+        with self.condition:
+            if self.inputs:
+                self._finish('finished')
 
-    def snapshot(self):
-        with self.lock:
-            tasks = []
-            for source in reversed(self.tasks):
-                folder = Path(source['directory'])
-                progress = read_json(folder / 'progress.json', {})
-                phase = source['phase']
-                if phase == 'initializing' and progress.get('phase') in {'generating', 'finalizing'}:
-                    phase = progress['phase']
-                files = []
-                for path in sorted((folder / 'detector').glob('segment_*.f32*')):
-                    try:
-                        size = path.stat().st_size
-                    except FileNotFoundError:
-                        continue
-                    files.append({'name': path.name, 'bytes': size,
-                                  'ready': source['data_ready'] and not path.name.endswith('.partial')})
-                tasks.append({k: source.get(k) for k in ('id', 'run_id', 'created_at', 'finished_at', 'stop_requested_at', 'data_ready', 'analysis', 'error', 'analysis_error', 'wall_seconds')} | {
-                    'phase': phase, 'directory': str(folder / 'detector'), 'files': files,
-                    'stage_detail': ('接收装置已接受采集任务；' + {'initializing':'初始化／首块计算尚未完成', 'generating':'正在生成样本', 'finalizing':'正在关闭文件和校验'}.get(progress.get('phase'), '尚未报告首块样本')) if (folder / 'generation_entered.json').is_file() else ('等待接收装置接受采集任务' if source['phase'] in WRITING else '本轮执行记录不可用'),
-                    'exit_code': source.get('exit_code'),
-                    'wall_seconds': source.get('wall_seconds', time.monotonic()-source['started_monotonic'] if source['phase'] in WRITING else None),
-                    'bytes': sum(f['bytes'] for f in files),
-                    'sample_count': source.get('sample_count', progress.get('sampleCount', 0)),
-                    'signal_seconds': source.get('signal_seconds', progress.get('signalSeconds', 0)),
-                    'limit': read_json(folder / 'limit.json'),
-                    'plots': [name for name in PLOTS if (folder / 'detector' / name).is_file()],
-                    'charts': [name for name in CHARTS if (folder / 'detector' / name).is_file()],
-                    'analysis_report': read_json(folder / 'detector/analysis.json')})
-            return {'settings': dict(self.settings), 'tasks': tasks, 'busy': self.busy(), 'receiver': self.receiver(),
-                    'storage_limit_bytes': 2 * 1024**3}
+    def _finish(self, phase):
+        try:
+            self._close_volume()
+        except OSError as exc:
+            self.current.update(error='检测数据收尾失败', phase='failed')
+            write_error = exc
+        else:
+            self.current['phase'] = phase
+            write_error = None
+        finally:
+            for stream in self.inputs:
+                stream.close()
+            self.inputs = []
+            self.source = None
+        if write_error:
+            self._log_error(write_error)
+        task = self.current
+        try:
+            write_json(task['directory'] / 'manifest.json', {
+                'schema': 'detector-iq-i16-v1',
+                'run_id': task['run_id'],
+                'sample_rate_hz': task['rate'],
+                'format': 'interleaved signed int16 I,Q',
+                'byte_order': task['byte_order'],
+                'sample_count': task['bytes'] // SAMPLE_BYTES,
+                'closed_volumes': task['volumes'],
+                'complete': task['phase'] == 'finished',
+            })
+        except OSError as exc:
+            task.update(error='检测数据收尾失败', phase='failed')
+            self._log_error(exc)
+
+    def _log_error(self, exc):
+        try:
+            with (self.current['directory'] / 'capture.log').open('a', encoding='utf-8') as log:
+                print(str(exc), file=log)
+        except OSError:
+            pass
+
+    def _close_volume(self):
+        if not self.volume:
+            return
+        task = self.current
+        path = Path(self.volume.name)
+        stream, self.volume = self.volume, None
+        stream.close()
+        if path.stat().st_size != task['volume_bytes'] or task['volume_bytes'] % SAMPLE_BYTES:
+            raise OSError('分卷字节数或复样点边界校验失败')
+        if not task['volume_bytes']:
+            path.unlink()
+            return
+        closed = path.with_suffix('')
+        path.rename(closed)
+        task['volumes'] += 1
+        task['volume_bytes'] = 0
+        if (task['volumes'] - 1) % 10 == 0:
+            # Guarantee the first representative, then coalesce newer requests.
+            if task['volumes'] == 1:
+                task['first'] = closed
+            else:
+                self.pending = closed
+            task['analysis'] = 'working'
+            self.condition.notify_all()
+
+    def _copy(self):
+        while True:
+            with self.condition:
+                if self.closed:
+                    return
+                task = self.current
+                if not task or task['phase'] != 'running':
+                    self.condition.wait()
+                    continue
+                elapsed = self.clock() - self.origin
+                target = self.origin_bytes + elapsed * task['rate'] // 10**9 * SAMPLE_BYTES
+                count = min(target - task['bytes'], self.volume_size - task['volume_bytes'], BLOCK_BYTES)
+                if count < SAMPLE_BYTES:
+                    self.condition.wait(.005)
+                    continue
+                try:
+                    block = self.source.read(count)
+                    if not block:
+                        self.source.seek(0)
+                        block = self.source.read(count)
+                    if not block or len(block) % SAMPLE_BYTES:
+                        raise OSError('输入文件为空或样点不完整')
+                    if self.volume is None:
+                        path = task['directory'] / f"segment_{task['volumes']+1:06d}.iq.i16.partial"
+                        self.volume = path.open('xb', buffering=0)
+                    written = self.volume.write(block)
+                    task['volume_bytes'] += written
+                    task['bytes'] += written
+                    if written != len(block):
+                        raise OSError('未能完整写入数据块')
+                    if task['volume_bytes'] == self.volume_size:
+                        self._close_volume()
+                except OSError as exc:
+                    task['error'] = '检测数据保存失败'
+                    self._log_error(exc)
+                    self._finish('failed')
+            # Release the condition between blocks even when storage falls behind.
+            time.sleep(0)
+
+    def _analyze(self):
+        while True:
+            with self.condition:
+                if self.closed:
+                    return
+                task = self.current
+                source = (task.pop('first', None) if task else None)
+                if source is None:
+                    source, self.pending = self.pending, None
+                if source is None:
+                    if self.worker:
+                        try:
+                            (self.worker.directory / 'LEASE').touch()
+                        except OSError:
+                            self.worker.close()
+                            self.worker = None
+                    self.condition.wait(2)
+                    continue
+            try:
+                charts = self._analyze_volume(task, source)
+            except (ValueError, OSError, TypeError) as exc:
+                with self.condition:
+                    if self.current is task:
+                        task['analysis'] = 'failed'
+                        self._log_error(exc)
+            else:
+                with self.condition:
+                    if self.current is task:
+                        if charts['search'] or task['charts'] is None:
+                            task['charts'] = charts
+                        task['analysis'] = 'working' if self.pending else 'ready'
+
+    def _analyze_volume(self, task, source):
+        executable = task['matlab']
+        if not isinstance(executable, str) or not Path(executable).is_file():
+            raise ValueError('未配置可用的 MATLAB')
+        directory = task['directory'] / 'analysis'
+        directory.mkdir(exist_ok=True)
+        request = directory / 'request.json'
+        result = directory / (source.name + '.json')
+        write_json(request, dict(taskDirectory=str(directory), source=str(source),
+                                 result=str(result), sampleRateHz=task['rate'],
+                                 byteOrder=task['byte_order']))
+        if self.worker and (self.worker.executable != executable or self.worker.status()['phase'] == 'failed'):
+            self.worker.close()
+            self.worker = None
+        if not self.worker:
+            self.worker = self.worker_factory(self.directory / 'workers' / uuid.uuid4().hex,
+                                              executable, MATLAB_SOURCE, 'analysis')
+        while not self.closed:
+            (self.worker.directory / 'LEASE').touch()
+            phase = self.worker.status()['phase']
+            if phase == 'ready':
+                break
+            if phase == 'failed':
+                raise ValueError('分析进程启动失败')
+            time.sleep(.1)
+        if self.closed or self.worker.run(request, 'gps_capture_analyze', directory / 'analysis.log'):
+            raise ValueError('监测数据分析失败')
+        charts = read_json(result)
+        if not isinstance(charts, dict) or 'spectrum' not in charts or 'search' not in charts or 'correlation' not in charts:
+            raise ValueError('监测图表结果无效')
+        return {**charts, 'version': source.name}
+
+    def snapshot(self, include_charts=False):
+        with self.condition:
+            task = self.current
+            return {'settings': {'output_directory': self.settings.get('output_directory', '')},
+                    'monitor': {key: task[key] for key in ('run_id', 'phase', 'analysis', 'error')} if task else None,
+                    'chart_version': task['charts']['version'] if task and task['charts'] else None,
+                    **({'charts': task['charts'] if task else None} if include_charts else {})}
 
     def pick_directory(self):
         if os.name != 'nt':
@@ -436,22 +352,16 @@ class CaptureManager:
             raise ValueError('无法打开本机目录选择窗口，请直接输入绝对路径')
         return result.stdout.strip()
 
-    def open_directory(self, task_id):
-        task = self.task(task_id)
-        if not task or os.name != 'nt':
-            raise ValueError('仅支持打开本机 Windows 上已知任务的目录')
-        os.startfile(str(Path(task['directory'], 'detector')))  # user-clicked, known directory only
-
     def close(self):
-        if self.closed:
-            return
-        self.closed = True
-        self.stop()
-        for thread in self.threads:
-            thread.join(timeout=30)
-        self.analysis_queue.put(None)
-        self.analyzer.join(timeout=30)
-        self.wake.set()
-        self.monitor.join(timeout=2)
-        with self.lock:
-            self._release_workers()
+        with self.condition:
+            if self.closed:
+                return
+            self.stop()
+            self.closed = True
+            self.condition.notify_all()
+        self.writer.join()
+        if self.worker:
+            self.worker.close()
+        self.analyzer.join(timeout=2)
+        if self.worker:
+            self.worker.close()

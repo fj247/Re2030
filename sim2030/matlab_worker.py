@@ -88,6 +88,7 @@ class MatlabWorker:
             try:
                 _write(self.directory / 'command.json', {'id':job_id, 'entry':entry,
                        'requestFile':str(request), 'logFile':str(log)})
+                last_lease = time.monotonic()
                 while True:
                     result = _read(result_file)
                     if result is not None:
@@ -95,6 +96,10 @@ class MatlabWorker:
                         return result['exitCode']
                     if self.process.poll() is not None:
                         raise ValueError('接收装置进程意外退出，请查看 ' + str(self.directory / 'worker.log'))
+                    now = time.monotonic()
+                    if now - last_lease >= 2:
+                        (self.directory / 'LEASE').touch()
+                        last_lease = now
                     time.sleep(.05)
             finally:
                 self.busy = False

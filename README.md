@@ -24,6 +24,8 @@
 - `tests/`：使用标准库 `unittest` 的回归测试。
 - `main.py`：无界面运行入口或演示平面入口。
 
+授时场景的监测数据配置、保存目录与 MATLAB 分析见 [授时场景无线信号监测](WIRELESS_CAPTURE.md)。
+
 ## 运行场景（无界面）
 
 ```powershell

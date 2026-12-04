@@ -171,18 +171,27 @@ class Application:
         for operation in config.operations:
             self.submit_operation(operation)
 
-        if self.wireless:
-            self.wireless.set_scene(config.scenario_id == "substation-time-attack")
         self.status = STATUS_READY
         self._last_step_summary = self._summary()
         return self.run_id
 
+    def _timing_monitor(self):
+        if self.config and self.config.scenario_id == "substation-time-attack":
+            return self.wireless
+        return None
+
     def start(self) -> None:
         if self.status in (STATUS_READY, STATUS_PAUSED):
+            monitor = self._timing_monitor()
+            if monitor:
+                monitor.start(self.run_id)
             self.status = STATUS_RUNNING
 
     def pause(self) -> None:
         if self.status == STATUS_RUNNING:
+            monitor = self._timing_monitor()
+            if monitor:
+                monitor.pause()
             self.status = STATUS_PAUSED
 
     def stop(self) -> None:
@@ -302,7 +311,12 @@ class Application:
     def _submit_control(self, request: Dict[str, Any], request_id: str) -> Dict[str, Any]:
         action = request.get("operation_type") or request.get("action_type", "")
         if action in ("start", "start_run"):
-            self.start()
+            try:
+                self.start()
+            except ValueError as exc:
+                return {"request_id": request_id, "status": "rejected", "reason": str(exc)}
+            except OSError:
+                return {"request_id": request_id, "status": "rejected", "reason": "检测节点无法访问保存位置或后台输入"}
             return {"request_id": request_id, "status": "accepted", "action": "start", "summary": self._summary()}
         if action in ("pause", "pause_run"):
             self.pause()
@@ -313,7 +327,15 @@ class Application:
         if action == "step_once":
             if self.config is None or self.status not in (STATUS_READY, STATUS_PAUSED):
                 return {"request_id": request_id, "status": "rejected", "reason": "单步操作仅可在就绪或暂停时执行"}
-            self.start()
+            monitor = self._timing_monitor()
+            if monitor:
+                try:
+                    monitor.start(self.run_id, paused=True)
+                except ValueError as exc:
+                    return {"request_id": request_id, "status": "rejected", "reason": str(exc)}
+                except OSError:
+                    return {"request_id": request_id, "status": "rejected", "reason": "检测节点无法访问保存位置或后台输入"}
+            self.status = STATUS_RUNNING
             try:
                 self._step_locked()
             finally:
@@ -333,36 +355,34 @@ class Application:
             return {"request_id": request_id, "status": "rejected",
                     "reason": f"设备 {device_id} 不支持手动攻击操作"}
 
+        monitor = self._timing_monitor()
+        if monitor and self.status not in (STATUS_RUNNING, STATUS_PAUSED):
+            return {"request_id": request_id, "status": "rejected", "reason": "请先开始推演"}
+
         if action_type == "start_attack":
             if device.emitting:
                 return {"request_id": request_id, "status": "noop", "action": action_type,
                         "reason": "攻击已在进行"}
-            capture_id = None
-            if self.wireless and self.config.scenario_id == "substation-time-attack":
-                try:
-                    capture_id = self.wireless.start(self.run_id)
-                except (ValueError, OSError) as exc:
-                    return {"request_id": request_id, "status": "rejected", "reason": str(exc)}
             effect = device.build_effect_request(self.current_time_us)
             receipt = self.engine.submit_effect(effect)
             if receipt.get("status") != "accepted":
-                if capture_id:
-                    self.wireless.stop(capture_id)
                 return {"request_id": request_id, "status": "rejected",
                         "reason": receipt.get("reason", "作用被拒绝")}
+            if monitor:
+                monitor.switch(mixed=True)
             device.set_emitting(True)
             self._record_manual_attack(device, effect, "accepted")
             self._last_step_summary = self._summary()
             return {"request_id": request_id, "status": "accepted", "action": action_type,
                     "effect_id": effect.effect_id, "target_id": effect.target_id}
 
-        if self.wireless and self.config.scenario_id == "substation-time-attack":
-            self.wireless.stop()
         if not device.emitting:
             return {"request_id": request_id, "status": "noop", "action": action_type,
                     "reason": "攻击未进行"}
         effect = device.build_effect_request(self.current_time_us)
         self.engine.clear_effect(effect.effect_id)
+        if monitor:
+            monitor.switch(mixed=False)
         device.set_emitting(False)
         self._record_manual_attack(device, effect, "cleared")
         self._last_step_summary = self._summary()

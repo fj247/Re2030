@@ -4,63 +4,80 @@ const vm = require('node:vm');
 const fs = require('node:fs');
 const path = require('node:path');
 
-async function renderTask(report, charts=[], plots=[], receiver={detail:'接收装置已就绪'}) {
-  const elements = new Map(), mounted=[];
-  const document = {getElementById(id) {
-    if (!elements.has(id)) elements.set(id, {hidden:true, style:{}, addEventListener(){}});
-    return elements.get(id);
-  }};
-  const task = {id:'capture-test', created_at:'2026-10-28T00:00:00Z', phase:'generating',
-    analysis:'running', data_ready:false, files:[], bytes:0, charts, plots, analysis_report:report};
-  const context = {window:{WirelessCharts:{mount(element,data){mounted.push(data);}}}, document, setInterval(){},
-    fetch:async url => ({ok:true, json:async () => url==='/api/wireless'?
-      {settings:{}, tasks:[task], receiver}:{kind:url.split('/').pop()}})};
-  vm.runInNewContext(fs.readFileSync(path.join(__dirname,
-    '../sim2030/presentation/static/wireless-view.js'), 'utf8'), context);
-  context.window.WirelessView.bind();
-  await new Promise(resolve => setImmediate(resolve));
-  return {html:elements.get('wireless-tasks').innerHTML, mounted,
-    receiver:elements.get('wireless-receiver').textContent};
+function fakeNode(tag) {
+  return {
+    tag, hidden: true, children: [], style: {}, addEventListener() {},
+    append(...nodes) { this.children.push(...nodes); },
+    replaceChildren(...nodes) { this.children = nodes; }
+  };
 }
 
-test('three numeric charts render while capture continues; requested wording is respected', async () => {
-  const {html,mounted,receiver} = await renderTask({sourceFile:'segment_000001.iq.f32',
-    sourceDurationSeconds:.05, spectrum:'saved', search:'saved', correlation:'saved',
-    presence:'supported_in_tested_windows'}, ['mean_psd.json','prn_search.json','correlation.json']);
-  assert.equal((html.match(/<figure/g) || []).length, 3);
-  assert.equal(mounted.length,3);
-  assert.ok(!html.includes('<img'));
-  assert.ok(html.includes('0.050000 秒（首个分片）'));
-  assert.ok(html.includes('PRN 证据：所检窗口支持目标 PRN 结构'));
-  assert.ok(html.includes('平均功率谱：已生成'));
-  assert.ok(!html.includes('概览：'));
-  assert.ok(!html.includes('不代表全程统计'));
-  assert.ok(!html.includes('身份识别'));
-  assert.equal(receiver,'接收装置已就绪');
+function fixture() {
+  const elements = new Map();
+  const mounted = [];
+  const document = {
+    createElement: fakeNode,
+    getElementById(id) {
+      if (!elements.has(id)) elements.set(id, fakeNode(id));
+      return elements.get(id);
+    }
+  };
+  const state = {
+    settings: {output_directory: 'C:/monitor'},
+    monitor: {run_id: 'one', analysis: 'working'},
+    chart_version: null
+  };
+  let chartResponse;
+  let tick;
+  const window = {WirelessCharts: {mount(node, data) { mounted.push(data); }}};
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname,
+    '../sim2030/presentation/static/wireless-view.js'), 'utf8'), {
+    window, document, setInterval(cb) { tick = cb; },
+    fetch: async url => ({ok: true, json: async () =>
+      url === '/api/wireless/charts' ? chartResponse : {...state}})
+  });
+  window.WirelessView.bind();
+  function setCharts(version, charts) {
+    state.chart_version = version;
+    chartResponse = {...state, charts};
+  }
+  return {view: window.WirelessView, mounted, elements, setCharts,
+    tick: () => tick(), state};
+}
+
+test('the previous three-chart set remains visible until the next set is ready', async () => {
+  const ui = fixture();
+  const charts = {spectrum: {kind: 'spectrum'}, search: {kind: 'search'},
+    correlation: {kind: 'correlation'}};
+  ui.view.scene(true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(ui.mounted.length, 0);
+  ui.setCharts('segment_1', charts);
+  await ui.tick();
+  const panel = ui.elements.get('wireless-tasks');
+  const first = panel.children[0];
+  assert.equal(first.children.length, 3);
+  assert.equal(ui.mounted.length, 3);
+  await ui.tick();
+  assert.equal(panel.children[0], first);
+  ui.setCharts('segment_11', charts);
+  await ui.tick();
+  assert.notEqual(panel.children[0], first);
+  assert.equal(panel.children[0].children.length, 3);
+  assert.equal(ui.mounted.length, 6);
 });
 
-test('PSD is displayed before PRN search completes', async () => {
-  const {html,mounted} = await renderTask({sourceFile:'segment_000001.iq.f32',
-    sourceDurationSeconds:.05, spectrum:'saved', search:'pending', correlation:'pending', presence:'pending'},
-    ['mean_psd.json']);
-  assert.equal(mounted.length,1);
-  assert.ok(html.includes('相关搜索图：计算中'));
-  assert.ok(html.includes('PRN 证据：分析中'));
-});
-
-test('short first segment reports omitted search and does not add missing charts', async () => {
-  const {html,mounted} = await renderTask({sourceFile:'segment_000001.iq.f32',sourceDurationSeconds:.01,
-    spectrum:'saved',presence:'insufficient_samples'}, ['mean_psd.json']);
-  assert.equal(mounted.length,1);
-  assert.ok(html.includes('数据不足 20 毫秒，未进行 PRN 搜索'));
-  assert.ok(!html.includes('wireless-chart-search'));
-});
-
-test('history keeps remaining three images, with no I/Q envelope figures', async () => {
-  const {html} = await renderTask({overview:'saved',presence:'inconclusive'}, [],
-    ['i_envelope.png','q_envelope.png','mean_psd.png','prn_search.png','correlation.png']);
-  assert.equal((html.match(/<figure/g) || []).length,3);
-  assert.ok(!html.includes('/files/i_envelope.png'));
-  assert.ok(!html.includes('/files/q_envelope.png'));
-  assert.ok(html.includes('历史图片'));
+test('short first volume displays a spectrum and two insufficient-sample labels', async () => {
+  const ui = fixture();
+  ui.setCharts('segment_1', {spectrum: {kind:'spectrum'}, search: [], correlation: []});
+  ui.view.scene(true);
+  await new Promise(resolve => setImmediate(resolve));
+  const cards = ui.elements.get('wireless-tasks').children[0].children;
+  assert.equal(ui.mounted.length, 1);
+  assert.equal(cards[1].children[1].textContent, '采样不足');
+  assert.equal(cards[2].children[1].textContent, '采样不足');
+  assert.equal(ui.elements.get('wireless-directory').value, 'C:/monitor');
+  ui.view.scene(false);
+  assert.equal(ui.elements.get('wireless-recover').hidden, true);
+  assert.deepEqual(ui.elements.get('wireless-tasks').children, []);
 });

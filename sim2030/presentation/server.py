@@ -19,7 +19,7 @@ from sim2030.presentation import views as presentation_views
 from sim2030.records import RunReader
 from sim2030.scenario import load_scenario
 from sim2030.goose_capture import SAMPLES
-from sim2030.wireless_capture import CaptureManager, FILES
+from sim2030.wireless_capture import CaptureManager
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
@@ -154,29 +154,8 @@ class PresentationServer:
                 return 200, self.capture.configure(self._parse_json(body)), _JSON_HEADERS
             if route == "/api/wireless/pick-directory" and method == "POST":
                 return 200, {"path": self.capture.pick_directory()}, _JSON_HEADERS
-            parts = route.split("/")
-            if len(parts) >= 5 and parts[3] == "tasks":
-                task_id = parts[4]
-                if not self.capture.task(task_id):
-                    return 404, {"error": "任务不存在"}, _JSON_HEADERS
-                if len(parts) == 6 and method == "POST":
-                    if parts[5] == "stop":
-                        self.capture.stop(task_id)
-                        return 200, self.capture.snapshot(), _JSON_HEADERS
-                    if parts[5] == "open":
-                        self.capture.open_directory(task_id)
-                        return 200, {"status": "opened"}, _JSON_HEADERS
-                if len(parts) == 7 and parts[5] == "files" and method == "GET":
-                    name = parts[6]
-                    # Raw IQ stays on disk; the browser receives only bounded JSON/images.
-                    if name not in FILES:
-                        raise ValueError("文件不允许由页面读取")
-                    path = self.capture.file(task_id, name)
-                    if not path.is_file():
-                        return 404, {"error": "结果尚未就绪"}, _JSON_HEADERS
-                    if path.stat().st_size > 16 * 1024**2:
-                        raise ValueError("展示文件过大")
-                    return 200, {"__bytes__": path.read_bytes()}, {"Content-Type": "image/png" if name.endswith('.png') else "application/json", "Cache-Control": "no-store"}
+            if route == "/api/wireless/charts" and method == "GET":
+                return 200, self.capture.snapshot(include_charts=True), _JSON_HEADERS
             return 404, {"error": "接口不存在"}, _JSON_HEADERS
         except (ValueError, OSError) as exc:
             return 400, {"error": str(exc)}, _JSON_HEADERS
@@ -439,8 +418,6 @@ class PresentationServer:
         if application is not None:
             self.application = application
             self.application.wireless = self.capture
-            if self.application.config:
-                self.capture.set_scene(self.application.config.scenario_id == "substation-time-attack")
         self._refresh_scenario_paths()
 
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
