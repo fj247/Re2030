@@ -81,3 +81,17 @@ test('short first volume displays a spectrum and two insufficient-sample labels'
   assert.equal(ui.elements.get('wireless-recover').hidden, true);
   assert.deepEqual(ui.elements.get('wireless-tasks').children, []);
 });
+
+test('capture progress updates without a chart set or MATLAB connection', async () => {
+  const ui = fixture();
+  ui.state.monitor = {run_id:'one', phase:'running', bytes:1048576, volumes:2,
+    analysis:'waiting_connection'};
+  ui.view.scene(true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(ui.elements.get('wireless-monitor-status').textContent, /正在采集.*1\.0 MiB.*2 个分卷/);
+  assert.equal(ui.elements.get('wireless-analysis-status').textContent, '等待后台分析连接');
+  assert.equal(ui.mounted.length, 0);
+  ui.state.monitor = {...ui.state.monitor, phase:'paused', bytes:2097152, volumes:4};
+  await ui.tick();
+  assert.match(ui.elements.get('wireless-monitor-status').textContent, /采集已暂停.*2\.0 MiB.*4 个分卷/);
+});

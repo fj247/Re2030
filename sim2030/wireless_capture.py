@@ -106,6 +106,9 @@ class CaptureManager:
             rate = config.get('sample_rate_hz', 25_000_000)
             volume_size = config.get('volume_bytes', 5_000_000)
             byte_order = config.get('byte_order', 'ieee-le')
+            matlab_mode = config.get('matlab_mode', 'desktop' if os.name == 'nt' else 'batch')
+            if matlab_mode not in ('desktop', 'batch'):
+                raise ValueError('后台分析连接模式无效')
             if type(rate) is not int or rate < 1000 or rate % 1000:
                 raise ValueError('后台监测采样率须为 1000 Hz 的整数倍')
             if type(volume_size) is not int or volume_size % SAMPLE_BYTES or volume_size < rate // 50 * SAMPLE_BYTES:
@@ -137,6 +140,7 @@ class CaptureManager:
             self.current = dict(run_id=run_id, directory=folder, phase='paused' if paused else 'running',
                                 bytes=0, volumes=0, volume_bytes=0, charts=None,
                                 analysis='waiting', error='', rate=rate, byte_order=byte_order,
+                                matlab_mode=matlab_mode,
                                 matlab=config.get('matlab') or self.settings.get('matlab') or default_matlab())
             self.condition.notify_all()
 
@@ -226,7 +230,8 @@ class CaptureManager:
                 task['first'] = closed
             else:
                 self.pending = closed
-            task['analysis'] = 'working'
+            if task['analysis'] in {'waiting', 'ready'}:
+                task['analysis'] = 'queued'
             self.condition.notify_all()
 
     def _copy(self):
@@ -277,6 +282,8 @@ class CaptureManager:
                 source = (task.pop('first', None) if task else None)
                 if source is None:
                     source, self.pending = self.pending, None
+                if source is not None and task.get('analysis_blocked'):
+                    source = None
                 if source is None:
                     if self.worker:
                         try:
@@ -295,14 +302,15 @@ class CaptureManager:
                         self._log_error(exc)
             else:
                 with self.condition:
-                    if self.current is task:
+                    if self.current is task and charts is not None:
                         if charts['search'] or task['charts'] is None:
                             task['charts'] = charts
                         task['analysis'] = 'working' if self.pending else 'ready'
 
     def _analyze_volume(self, task, source):
-        executable = task['matlab']
-        if not isinstance(executable, str) or not Path(executable).is_file():
+        desktop = task['matlab_mode'] == 'desktop'
+        executable = None if desktop else task['matlab']
+        if not desktop and (not isinstance(executable, str) or not Path(executable).is_file()):
             raise ValueError('未配置可用的 MATLAB')
         directory = task['directory'] / 'analysis'
         directory.mkdir(exist_ok=True)
@@ -311,22 +319,41 @@ class CaptureManager:
         write_json(request, dict(taskDirectory=str(directory), source=str(source),
                                  result=str(result), sampleRateHz=task['rate'],
                                  byteOrder=task['byte_order']))
-        if self.worker and (self.worker.executable != executable or self.worker.status()['phase'] == 'failed'):
+        if self.worker and (self.worker.desktop != desktop or self.worker.executable != executable
+                            or self.worker.stopping):
             self.worker.close()
             self.worker = None
         if not self.worker:
-            self.worker = self.worker_factory(self.directory / 'workers' / uuid.uuid4().hex,
-                                              executable, MATLAB_SOURCE, 'analysis')
+            worker_id = uuid.uuid4().hex
+            self.worker = self.worker_factory(self.directory / 'workers' / worker_id,
+                                              executable, MATLAB_SOURCE, 'analysis', desktop=desktop)
+            if desktop:
+                write_json(self.directory / 'desktop-session.json', {'worker_id': worker_id})
         while not self.closed:
+            with self.condition:
+                if self.current is not task:
+                    return None
+                phase = self.worker.status()['phase']
+                task['analysis'] = 'working' if phase == 'ready' or not desktop else 'waiting_connection'
             (self.worker.directory / 'LEASE').touch()
-            phase = self.worker.status()['phase']
             if phase == 'ready':
                 break
             if phase == 'failed':
-                raise ValueError('分析进程启动失败')
-            time.sleep(.1)
-        if self.closed or self.worker.run(request, 'gps_capture_analyze', directory / 'analysis.log'):
-            raise ValueError('监测数据分析失败')
+                task['analysis_blocked'] = True
+                error = self.worker.status()['error']
+                self.worker.close()
+                raise ValueError(error)
+            time.sleep(.2)
+        if self.closed:
+            return None
+        try:
+            code = self.worker.run(request, 'gps_capture_analyze', directory / 'analysis.log')
+        except ValueError:
+            if self.worker.status()['phase'] != 'ready':
+                self.worker.close()
+            raise
+        if code:
+            raise ValueError('监测数据分析失败，请查看 analysis.log')
         charts = read_json(result)
         if not isinstance(charts, dict) or 'spectrum' not in charts or 'search' not in charts or 'correlation' not in charts:
             raise ValueError('监测图表结果无效')
@@ -336,7 +363,8 @@ class CaptureManager:
         with self.condition:
             task = self.current
             return {'settings': {'output_directory': self.settings.get('output_directory', '')},
-                    'monitor': {key: task[key] for key in ('run_id', 'phase', 'analysis', 'error')} if task else None,
+                    'monitor': {key: task[key] for key in ('run_id', 'phase', 'analysis', 'error',
+                                                            'bytes', 'volumes')} if task else None,
                     'chart_version': task['charts']['version'] if task and task['charts'] else None,
                     **({'charts': task['charts'] if task else None} if include_charts else {})}
 

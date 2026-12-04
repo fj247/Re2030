@@ -1,4 +1,4 @@
-"""One persistent MATLAB process with an atomic, single-command file mailbox."""
+"""Run analysis through a single-command mailbox in desktop or batch MATLAB."""
 from pathlib import Path
 import json
 import os
@@ -23,19 +23,21 @@ def _write(path, value):
 
 
 class MatlabWorker:
-    def __init__(self, directory, executable, source, role):
+    def __init__(self, directory, executable, source, role, *, desktop=False):
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
         (self.directory / 'LEASE').touch()
         self.executable, self.source, self.role = executable, Path(source), role
+        self.desktop = desktop
         self.process = None
         self.error = ''
         self.started = time.monotonic()
         self.stopping = False
         self.busy = False
         self.lock = threading.Lock()
-        self.boot = threading.Thread(target=self._launch, daemon=True)
-        self.boot.start()
+        if not self.desktop:
+            self.boot = threading.Thread(target=self._launch, daemon=True)
+            self.boot.start()
 
     def _launch(self):
         quote = lambda value: str(value).replace("'", "''")
@@ -71,7 +73,14 @@ class MatlabWorker:
             return {'phase':'stopped', 'error':''}
         if self.process is not None and self.process.poll() is not None:
             return {'phase':'failed', 'error':f'接收装置进程已退出（{self.process.returncode}），请重新保存设置以准备装置'}
-        ready = (self.directory / 'ready.json').is_file() and self.process is not None
+        marker = self.directory / 'ready.json'
+        if self.desktop:
+            try:
+                ready = time.time() - marker.stat().st_mtime < 5
+            except FileNotFoundError:
+                ready = False
+            return {'phase': ('busy' if self.busy else 'ready') if ready else 'preparing', 'error': ''}
+        ready = marker.is_file() and self.process is not None
         if not ready and time.monotonic()-self.started > 300:
             self.error = '接收装置准备超时，请查看 ' + str(self.directory / 'worker.log')
             self.close()
@@ -89,14 +98,19 @@ class MatlabWorker:
                 _write(self.directory / 'command.json', {'id':job_id, 'entry':entry,
                        'requestFile':str(request), 'logFile':str(log)})
                 last_lease = time.monotonic()
+                deadline = last_lease + 180
                 while True:
                     result = _read(result_file)
                     if result is not None:
                         result_file.unlink(missing_ok=True)
                         return result['exitCode']
-                    if self.process.poll() is not None:
-                        raise ValueError('接收装置进程意外退出，请查看 ' + str(self.directory / 'worker.log'))
+                    if self.stopping:
+                        raise ValueError('分析连接已关闭')
+                    if self.process is not None and self.process.poll() is not None:
+                        raise ValueError('分析进程意外退出，请查看 ' + str(self.directory / 'worker.log'))
                     now = time.monotonic()
+                    if self.desktop and now >= deadline:
+                        raise ValueError('MATLAB 桌面分析超时，请检查 MATLAB 命令窗口')
                     if now - last_lease >= 2:
                         (self.directory / 'LEASE').touch()
                         last_lease = now

@@ -26,7 +26,7 @@ class ReplayFixture(unittest.TestCase):
         self.normal.write_bytes(NORMAL)
         self.mixed.write_bytes(MIXED)
         self.config = dict(normal=str(self.normal), mixed=str(self.mixed),
-                           sample_rate_hz=1000, volume_bytes=80)
+                           sample_rate_hz=1000, volume_bytes=80, matlab_mode="batch")
         write_json(self.manager.directory / 'replay.json', self.config)
         self.manager.configure({'output_directory': str(self.output)})
 
@@ -88,6 +88,33 @@ class ReplayFixture(unittest.TestCase):
             self.manager.start('invalid')
         self.assertIsNone(self.manager.current)
         self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_desktop_can_connect_after_monitoring_starts_without_launching_matlab(self):
+        from unittest.mock import patch
+
+        self.config['matlab_mode'] = 'desktop'
+        write_json(self.manager.directory / 'replay.json', self.config)
+        with patch('sim2030.matlab_worker.subprocess.Popen') as launch:
+            self.manager.start('run')
+            self.advance(20, 80)
+            self.wait_until(lambda: self.manager.snapshot()['monitor']['analysis'] == 'waiting_connection')
+            self.advance(20, 160)
+            progress = self.manager.snapshot()['monitor']
+            self.assertEqual((progress['bytes'], progress['volumes']), (160, 2))
+            self.assertIsNone(self.manager.snapshot()['chart_version'])
+            session = read_json(self.manager.directory / 'desktop-session.json')
+            mailbox = self.manager.directory / 'workers' / session['worker_id']
+            write_json(mailbox / 'ready.json', {'ready': True})
+            self.wait_until(lambda: (mailbox / 'command.json').is_file())
+            command = read_json(mailbox / 'command.json')
+            request = read_json(command['requestFile'])
+            self.assertTrue(request['source'].endswith('segment_000001.iq.i16'))
+            self.assertEqual(command['entry'], 'gps_capture_analyze')
+            chart = {'kind': 'test'}
+            write_json(request['result'], {'spectrum': chart, 'search': chart, 'correlation': chart})
+            write_json(mailbox / (command['id'] + '.json'), {'exitCode': 0})
+            self.wait_until(lambda: self.manager.snapshot()['chart_version'] == 'segment_000001.iq.i16')
+            launch.assert_not_called()
 
     def test_analysis_failure_does_not_stop_saving(self):
         self.config['matlab'] = str(self.root / 'missing-matlab')

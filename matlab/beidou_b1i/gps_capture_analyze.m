@@ -1,6 +1,6 @@
 function gps_capture_analyze(requestFile)
 % Analyze stored GPS L1 C/A receiver samples and publish one numeric chart set.
-request = jsondecode(fileread(requestFile));
+request = bds_capture_read_json(requestFile);
 fs = request.sampleRateHz;
 file = fopen(request.source, 'r', request.byteOrder);
 assert(file >= 0, 'Unable to open receiver samples.');

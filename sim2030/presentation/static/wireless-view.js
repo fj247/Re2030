@@ -35,6 +35,21 @@
  function key(snapshot){
   return snapshot.chart_version?`${snapshot.monitor.run_id}/${snapshot.chart_version}`:null;
  }
+ function renderStatus(snapshot){
+  const monitor=snapshot.monitor;
+  const phase={running:'正在采集',paused:'采集已暂停',finished:'采集已结束',failed:'采集异常'};
+  const progress=monitor?` · 已保存 ${((monitor.bytes??0)/1048576).toFixed(1)} MiB · ${monitor.volumes??0} 个分卷`:'';
+  $('wireless-monitor-status').textContent=monitor?
+   `${phase[monitor.phase]??'监测就绪'}${progress}${monitor.error?' · '+monitor.error:''}`:'推演开始后自动采集';
+  const analysis={
+   waiting:'等待首个分卷完成',
+   queued:'等待图表分析',
+   waiting_connection:'等待后台分析连接',
+   working:'正在分析监测图表',
+   failed:'监测图表分析失败，请检查后台日志。'
+  };
+  $('wireless-analysis-status').textContent=analysis[monitor?.analysis]??'';
+ }
  async function refresh(){
   if(!inScene||polling)return;
   polling=true;
@@ -45,9 +60,11 @@
     $('wireless-directory').value=snapshot.settings.output_directory;
     loaded=true;
    }
+   renderStatus(snapshot);
    if(key(snapshot)!==chartKey&&snapshot.chart_version){
     snapshot=await api('/charts');
     if(!inScene)return;
+    renderStatus(snapshot);
     if(snapshot.charts){
      renderCharts(snapshot.charts);
      chartKey=key(snapshot);
@@ -57,10 +74,6 @@
     $('wireless-tasks').replaceChildren();
     chartKey=null;
    }
-   const monitor=snapshot.monitor;
-   $('wireless-monitor-status').textContent=monitor?.error||
-    (monitor?.analysis==='failed'?'监测图表分析失败，请检查后台配置。':
-    (!snapshot.chart_version?'等待监测数据':''));
   }catch(error){
    if(inScene)notice(error.message);
   }finally{

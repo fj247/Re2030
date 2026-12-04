@@ -19,11 +19,11 @@ while ~exist(fullfile(directory,'SHUTDOWN'),'file')
     lease=dir(leaseFile);
     if isempty(lease) || (now-lease.datenum)*86400>30, break; end
     if ~exist(commandFile,'file'), pause(.05);continue; end
-    command=jsondecode(fileread(commandFile));delete(commandFile);
+    command=bds_capture_read_json(commandFile);delete(commandFile);
     code=0;
     try
         diary(command.logFile);diary on;
-        r=jsondecode(fileread(command.requestFile));
+        r=bds_capture_read_json(command.requestFile);
         if strcmp(command.entry,'bds_capture_entry')
             phase='generation';
         elseif any(strcmp(command.entry,{'bds_capture_analyze','gps_capture_analyze'}))
